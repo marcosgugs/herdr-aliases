@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Aliases",
+  "overlay": { "kind": "dialog", "width": 880, "height": 620 },
+  "palette": [
+    { "title": "Terminal aliases…", "command": "mod.open", "args": { "name": "aliases" }, "words": "alias shortcut command script shell workflow warp drive" }
+  ]
+}
