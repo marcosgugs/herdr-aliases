@@ -23,12 +23,27 @@ python3 $T remove --name=NAME
 Always use `--key=value` (a value that starts with `-` must not become an option). The output
 is JSON: `{ok, errors, warnings, params}`. Exit 0 = ok, 1 = errors, 2 = warnings pending.
 
+## On Windows
+
+The shell is PowerShell, and the aliases are PowerShell functions loaded from its profile
+(never touch `profile.ps1` either). What changes:
+
+- Run the script with `py -3` in place of `python3`:
+  `py -3 "$HOME\.config\herdr-app\mods\aliases\alias_tool.py" list`.
+- Write the command in PowerShell (`Remove-Item`, `$env:NAME = …`, `;` between commands), and
+  look for PowerShell's risks in the flow below: `Remove-Item -Recurse -Force`,
+  `Invoke-Expression` and `irm … | iex`, `-EncodedCommand`, `Set-ExecutionPolicy`,
+  `Start-Process -Verb RunAs`, writes to `$PROFILE`.
+- In a script, the extra arguments are `$args` and `@args`, not `"$@"` and `$1`.
+- To call the program of the same name, use `ls.exe …`, not `command ls …`.
+- A name that is a built-in alias (`gp`, `gl`, `gc`, `ls`) replaces it: prefer a `!` name.
+
 ## Naming
 
 A name may start with `!` (`!gpl`), which never clashes with an existing command; in zsh the
 user then gets a live list on `!` and Tab completion. Follow the convention the existing
 aliases use (`list` shows it); with none yet, ask once. Pass it in single quotes: `--name='!gpl'`.
-`!` names work in zsh only.
+`!` names work in zsh and PowerShell, not in bash.
 
 ## Writing the command
 

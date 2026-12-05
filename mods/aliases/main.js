@@ -2,9 +2,12 @@
 // alias_tool.py validates and writes (the herdr-alias agent skill uses the same script).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, appHome, theme, settings, props, closeOverlay, checking } from "herdr";
+import { exec, appHome, theme, settings, props, closeOverlay, checking, window } from "herdr";
 
 const PARAM = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::([^}]*))?\}\}/g;
+// On Windows `python3` is usually the Microsoft Store's stub, which runs and installs nothing:
+// the launcher comes first there, then `python`.
+const PYTHONS = () => (window()?.platform === "windows" ? [["py", "-3"], ["python"], ["python3"]] : [["python3"]]);
 
 export default class Aliases extends View {
   init(_props, cx) {
@@ -33,9 +36,24 @@ export default class Aliases extends View {
     cx.timer.after(600, () => this.name.focus());
   }
 
+  // The Python to run the script with: the first that answers. Asked once, with a command that
+  // changes nothing, so a save is never tried a second time with another one.
+  async findPython() {
+    for (const py of PYTHONS()) {
+      try {
+        const r = await exec(py[0], [...py.slice(1), "-c", "import sys; print(sys.version_info >= (3, 9))"], { timeout: 15000 });
+        if (r.code === 0 && r.stdout.trim() === "True") return py;
+      } catch {}
+    }
+    return null;
+  }
+
   async tool(args, timeout = 30000) {
     try {
-      const r = await exec("python3", [`${appHome()}/mods/aliases/alias_tool.py`, ...args], { timeout });
+      this.python ??= await this.findPython();
+      if (!this.python) return { ok: false, errors: ["Python 3.9 or newer was not found (python3, or py / python on Windows)."], warnings: [] };
+      const [python, ...first] = this.python;
+      const r = await exec(python, [...first, `${appHome()}/mods/aliases/alias_tool.py`, ...args], { timeout });
       return JSON.parse(r.stdout);
     } catch (e) {
       return { ok: false, errors: [`Could not run alias_tool.py: ${e?.message ?? e}`], warnings: [] };
