@@ -3,12 +3,14 @@
 
 The one place that validates and writes. Source of truth: ~/.config/herdr-aliases/aliases.json.
 From it come aliases.sh (one function per alias) and fn/<name>.sh (each alias's body).
+On Windows the shell is PowerShell: aliases.ps1, fn/<name>.ps1 and a line in its profile.
 Always prints JSON. Exit 0 = ok, 1 = errors, 2 = warnings that need --force.
 """
 import argparse
 import glob
 import json
 import os
+import pathlib
 import re
 import shlex
 import shutil
@@ -16,14 +18,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import urllib.parse
 
+WIN = os.name == "nt"
+EXT = ".ps1" if WIN else ".sh"
 HOME = os.path.expanduser("~")
 DIR = os.environ.get("HERDR_ALIASES_DIR") or os.path.join(HOME, ".config", "herdr-aliases")
 STORE = os.path.join(DIR, "aliases.json")
-OUT = os.path.join(DIR, "aliases.sh")
-INIT = os.path.join(DIR, "init.sh")
+OUT = os.path.join(DIR, "aliases" + EXT)
+INIT = os.path.join(DIR, "init" + EXT)
 INIT_ZSH = os.path.join(DIR, "init.zsh")
+PROFILES = os.path.join(DIR, "profiles.json")  # Windows: the PowerShell profiles the last install() found
 FN = os.path.join(DIR, "fn")
 MARK = "# herdr-aliases"
 
@@ -36,6 +40,12 @@ RESERVED = set(
     "repeat foreach end nocorrect noglob builtin command exec eval source local export unset "
     "return exit cd test true false".split()
 )
+if WIN:  # PowerShell's keywords: a function of that name could never be called
+    RESERVED |= set(
+        "begin break catch class continue data define do dynamicparam else elseif end enum exit filter "
+        "finally for foreach from function hidden if in param process return static switch throw trap "
+        "try until using var while workflow parallel sequence inlinescript configuration".split()
+    )
 
 DANGER = [
     (r"\brm\s+(?:\S+\s+)*?-\w*[rRf]\w*\s+(?:\S+\s+)*?[\"']?(?:/|~|\$HOME|\$\{HOME\}|\*|\.\.?)/?\*?[\"']?(?:\s|;|&|\||$)",
@@ -59,6 +69,23 @@ DANGER = [
     (r"\b(?:shutdown|reboot|halt)\b|\bkillall\b|\bkill\s+-9\s+-1\b", "shuts the machine down or kills processes in bulk"),
     (r"\b(?:curl|wget|nc|ncat)\b[^\n]*(?:\.ssh/|\.aws/credentials|\.env\b)", "sends a credentials file over the network"),
 ]
+# PowerShell's own ways of doing the same, checked on Windows on top of the list above.
+DANGER_PS = [
+    (r"(?i)\b(?:Remove-Item|ri|del|erase|rd|rmdir)\b[^\n;|]*\s-(?:Recurse|Force|r|fo|rf)\b",
+     "Remove-Item with -Recurse/-Force deletes without asking"),
+    (r"(?i)\b(?:iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b",
+     "downloads a script and runs it straight in the shell"),
+    (r"(?i)\b(?:iex|Invoke-Expression)\b", "uses Invoke-Expression (runs text as code)"),
+    (r"(?i)\s-(?:EncodedCommand|enc|ec)\s+[A-Za-z0-9+/=]{16,}", "runs an encoded (obfuscated) command"),
+    (r"(?i)\b(?:Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition|diskpart)\b|\bformat\s+[a-z]:",
+     "erases a disk or partition"),
+    (r"(?i)\b(?:Stop-Computer|Restart-Computer)\b", "shuts the machine down"),
+    (r"(?i)\bSet-ExecutionPolicy\b|\bStart-Process\b[^\n;|]*-Verb\s+RunAs\b|\bgsudo\b",
+     "runs as administrator or changes what scripts may run"),
+    (r"(?i)(?:>>?|\b(?:Add-Content|Set-Content|Out-File)\b)[^\n;|]*(?:\$PROFILE\b|\.ssh[\\/]|\.aws[\\/]|\.gnupg[\\/])",
+     "writes to the shell profile or a credentials file"),
+    (r"(?i)\breg(?:\.exe)?\s+delete\b|\bRemove-ItemProperty\b[^\n;|]*\bHK(?:LM|CU|CR)\b", "deletes from the registry"),
+]
 SECRETS = [
     r"AKIA[0-9A-Z]{16}",
     r"gh[pousr]_[A-Za-z0-9]{30,}",
@@ -73,19 +100,42 @@ SECRETS = [
 
 def load():
     try:
-        with open(STORE) as f:
+        with open(STORE, encoding="utf-8") as f:
             return json.load(f).get("aliases", [])
     except FileNotFoundError:
         return []
 
 
+def encoding_of(path):
+    # Windows PowerShell 5.1 reads a script without a BOM in the system's code page.
+    return "utf-8-sig" if path.endswith(".ps1") else "utf-8"
+
+
 def write(path, text):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding=encoding_of(path), newline="\n") as f:
         f.write(text)
     os.chmod(tmp, 0o600)  # shells source these: only the owner may write
     os.replace(tmp, path)
+
+
+def psq(s):
+    """A PowerShell single-quoted string. The curly quotes end one too, so they are doubled as well."""
+    return "'" + re.sub("(['‘’‚‛])", r"\1\1", s) + "'"
+
+
+def ps_exes():
+    """The PowerShells installed here, the one new tabs open first."""
+    return [p for p in (shutil.which("pwsh"), shutil.which("powershell")) if p]
+
+
+def ps(exe, script, profile=False, timeout=20):
+    """Runs a script in PowerShell. Scripts here use single quotes only: no quoting to survive."""
+    args = [exe, "-NoLogo", "-NonInteractive"] + ([] if profile else ["-NoProfile"])
+    return subprocess.run(args + ["-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def store(aliases):
@@ -102,8 +152,41 @@ def params_of(cmd):
     return list(out.items())
 
 
+PS_NOT_A_COMMAND = set("if for foreach while do switch try function filter return throw param begin process end "
+                       "class enum using trap break continue exit".split())
+
+
+def body_ps(a):
+    """The same file for PowerShell: `. file @args`. Parameters are ${_p_name}, what is left stays in $args."""
+    name, cmd = a["name"], a["command"].strip("\n")
+    params = params_of(cmd)
+    lines = ["# %s (generated by herdr-aliases; do not edit)" % name]
+    for i, (p, default) in enumerate(params):
+        v = "$_p_" + p
+        lines.append("%s = if ($args.Count -gt %d) { [string]$args[%d] } else { '' }" % (v, i, i))
+        if default is not None:
+            lines.append("if (-not %s) { %s = %s }" % (v, v, psq(default)))
+        else:
+            lines.append("if (-not %s) { %s = Read-Host %s }" % (v, v, psq(p)))
+            lines.append("if (-not %s) { throw %s }" % (v, psq("%s: missing %s" % (name, p))))
+    if params:
+        lines.append("$args = @($args | Select-Object -Skip %d)" % len(params))
+        cmd = PARAM_RE.sub(lambda m: "${_p_%s}" % m.group(1), cmd)
+    else:
+        # Like a plain alias, extra arguments go at the end: only where the line ends in a command
+        # that can take them (not an expression, an assignment or a block).
+        s = cmd.strip()
+        first = re.split(r"\s", s, maxsplit=1)[0].lower() if s else ""
+        if ("\n" not in cmd and s and s[0] not in "$([{@\"'0123456789" and s[-1] not in "};|`&,("
+                and first not in PS_NOT_A_COMMAND and not re.search(r"(?i)[$@]args\b|\$input\b", cmd)):
+            cmd += " @args"
+    return "\n".join(lines + [cmd]) + "\n"
+
+
 def body_of(a):
     """The file the alias's function loads with `. file "$@"`."""
+    if WIN:
+        return body_ps(a)
     name, cmd = a["name"], a["command"].strip("\n")
     params = params_of(cmd)
     lines = ["# %s (generated by herdr-aliases; do not edit)" % name]
@@ -125,7 +208,58 @@ def body_of(a):
     return "\n".join(lines + [cmd]) + "\n"
 
 
+# aliases.ps1, before the aliases. In PowerShell an alias wins over a function, and Windows PowerShell
+# can't remove a built-in one (gp, gl, gc, ls…) from inside a function, which is where a reload runs.
+# So an alias of the same name is pointed at ours, and put back when ours goes. Remove-Item takes
+# no scope in a function: path (it does nothing, silently); the plain path removes the global one.
+ALIASES_PS_HEAD = r"""# Generated by herdr-aliases (Herdr's "aliases" mod). Do not edit.
+foreach ($_ha_n in @($global:_HerdrAliasesNames | Where-Object { $_ })) {  # never an empty name: "function:" is every function
+  Remove-Item -LiteralPath "function:$_ha_n" -ErrorAction SilentlyContinue
+  if ($global:_HerdrAliasesOrig -and $global:_HerdrAliasesOrig.ContainsKey($_ha_n)) {
+    $_ha_a = Get-Alias -Name $_ha_n -Scope Global -ErrorAction SilentlyContinue
+    $_ha_o = if ($_ha_a -and "$($_ha_a.Options)" -match 'AllScope') { 'AllScope' } else { 'None' }
+    Set-Alias -Name $_ha_n -Value $global:_HerdrAliasesOrig[$_ha_n] -Scope Global -Force -Option $_ha_o
+    Remove-Item -LiteralPath "function:_ha_$_ha_n" -ErrorAction SilentlyContinue
+  }
+}
+$global:_HerdrAliasesOrig = @{}
+function global:_HerdrAliasesDefine([string]$n, [scriptblock]$body) {
+  Set-Item -LiteralPath "function:global:$n" -Value $body
+  $a = Get-Alias -Name $n -Scope Global -ErrorAction SilentlyContinue
+  if (-not $a) { return }
+  Set-Item -LiteralPath "function:global:_ha_$n" -Value $body
+  $global:_HerdrAliasesOrig[$n] = $a.Definition
+  $o = if ("$($a.Options)" -match 'AllScope') { 'AllScope' } else { 'None' }
+  Set-Alias -Name $n -Value "_ha_$n" -Scope Global -Force -Option $o
+}
+"""
+
+
+def regenerate_ps(aliases):
+    os.makedirs(FN, exist_ok=True)
+    keep = set()
+    desc = lambda a: (a.get("description") or a["command"].split("\n")[0])[:60]
+    out = [
+        ALIASES_PS_HEAD.rstrip("\n"),
+        "$global:_HerdrAliasesNames = @(%s)" % ", ".join(psq(a["name"]) for a in aliases),
+        "$global:_HerdrAliasesDescs = @(%s)" % ", ".join(psq(desc(a)) for a in aliases),
+    ]
+    for a in aliases:
+        path = os.path.join(FN, a["name"] + ".ps1")
+        write(path, body_ps(a))
+        keep.add(a["name"] + ".ps1")
+        out.append("_HerdrAliasesDefine %s { . %s @args }" % (psq(a["name"]), psq(path)))
+    for f in os.listdir(FN):
+        if f not in keep:
+            os.remove(os.path.join(FN, f))
+    out.append("Remove-Item -LiteralPath 'function:_HerdrAliasesDefine' -ErrorAction SilentlyContinue")
+    out.append("Remove-Variable -Name _ha_n, _ha_a, _ha_o -ErrorAction SilentlyContinue")
+    write(OUT, "\n".join(out) + "\n")
+
+
 def regenerate(aliases):
+    if WIN:
+        return regenerate_ps(aliases)
     os.makedirs(FN, mode=0o700, exist_ok=True)
     keep = set()
     desc = lambda a: (a.get("description") or a["command"].split("\n")[0])[:60]
@@ -212,49 +346,141 @@ fi
 """
 
 
+# PowerShell has no hook before the prompt: the prompt function is wrapped once, and handed the
+# status of the last command ($? and $LASTEXITCODE) the way it would have found it.
+INIT_PS = r"""# herdr-aliases: loads the aliases and reloads them by itself when the file changes.
+function global:_HerdrAliasesLoad {
+  $f = @OUT@
+  $i = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+  if (-not $i) { return }
+  $m = $i.LastWriteTimeUtc.Ticks
+  if ($m -eq $global:_HerdrAliasesMtime) { return }
+  $global:_HerdrAliasesMtime = $m
+  try { . $f } catch { Write-Warning ('herdr-aliases: ' + $_.Exception.Message) }
+}
+_HerdrAliasesLoad
+if ($function:prompt -and -not $global:_HerdrAliasesPrompt) {
+  $global:_HerdrAliasesPrompt = $function:prompt
+  function global:prompt {
+    $ok = $?; $code = $global:LASTEXITCODE
+    _HerdrAliasesLoad
+    $global:LASTEXITCODE = $code
+    if (-not $ok) { Write-Error '' -ErrorAction Ignore }
+    & $global:_HerdrAliasesPrompt
+  }
+}
+"""
+
+_ps_profiles = None
+
+
+def ps_profiles():
+    """[(exe, its profile for every host, its execution policy)], one per installed PowerShell."""
+    global _ps_profiles
+    if _ps_profiles is None:
+        _ps_profiles = []
+        for exe in ps_exes():
+            try:
+                r = ps(exe, "'herdr-profile: ' + $PROFILE.CurrentUserAllHosts + '|' + (Get-ExecutionPolicy)")
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            m = re.search(r"^herdr-profile: (.+)\|(\w+)\s*$", r.stdout, re.M)
+            if m:
+                _ps_profiles.append((exe, m.group(1).strip(), m.group(2)))
+    return _ps_profiles
+
+
 def rc_files():
     if os.environ.get("HERDR_ALIASES_RC"):
-        return os.environ["HERDR_ALIASES_RC"].split(":")
+        return os.environ["HERDR_ALIASES_RC"].split(os.pathsep)
+    if WIN:
+        return [p for _, p, _ in ps_profiles()]
     zshrc = os.path.join(os.environ.get("ZDOTDIR") or HOME, ".zshrc")
     bashrc = os.path.join(HOME, ".bashrc")
     shell = os.path.basename(os.environ.get("SHELL", "zsh"))
     return [p for p, sh in ((zshrc, "zsh"), (bashrc, "bash")) if os.path.exists(p) or shell == sh]
 
 
+def read_rc(rc):
+    """(text, encoding) of an rc file; ("", None) when there is none. A PowerShell profile may be UTF-16."""
+    try:
+        with open(rc, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return "", None
+    enc = "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-16-be" if raw[:2] == b"\xfe\xff" else "utf-8"
+    return raw.decode(enc, errors="replace"), enc
+
+
 def installed():
-    for rc in rc_files():
-        try:
-            with open(rc) as f:
-                if MARK not in f.read():
-                    return False
-        except FileNotFoundError:
+    rcs = rc_files()
+    if WIN and not os.environ.get("HERDR_ALIASES_RC"):
+        try:  # what the last install() found: asking each PowerShell again takes a second
+            with open(PROFILES, encoding="utf-8") as f:
+                rcs = json.load(f)
+        except (OSError, ValueError):
+            return False
+    for rc in rcs:
+        if MARK not in read_rc(rc)[0]:
             return False
     return os.path.exists(INIT)
 
 
 def install():
-    """Writes init.sh / init.zsh and adds one line to each rc file. Idempotent."""
-    write(INIT, INIT_SH.replace("@OUT@", shlex.quote(OUT)).replace("@ZSH@", shlex.quote(INIT_ZSH)))
-    write(INIT_ZSH, INIT_ZSH_SRC)
+    """Writes init.sh / init.zsh (init.ps1 on Windows) and adds one line to each rc file. Idempotent."""
+    rcs = rc_files()
+    if WIN:
+        write(INIT, INIT_PS.replace("@OUT@", psq(OUT)))
+        line = "if (Test-Path -LiteralPath %s) { . %s }  %s\n" % (psq(INIT), psq(INIT), MARK)
+        write(PROFILES, json.dumps(rcs))
+    else:
+        write(INIT, INIT_SH.replace("@OUT@", shlex.quote(OUT)).replace("@ZSH@", shlex.quote(INIT_ZSH)))
+        write(INIT_ZSH, INIT_ZSH_SRC)
+        line = "[ -f %s ] && . %s  %s\n" % (shlex.quote(INIT), shlex.quote(INIT), MARK)
     changed = []
-    for rc in rc_files():
-        text = open(rc).read() if os.path.exists(rc) else ""
+    for rc in rcs:
+        text, enc = read_rc(rc)
         if MARK in text:
             continue
-        line = "[ -f %s ] && . %s  %s\n" % (shlex.quote(INIT), shlex.quote(INIT), MARK)
-        with open(rc, "a") as f:
-            f.write(("" if text.endswith("\n") or not text else "\n") + line)
+        if os.path.dirname(rc):
+            os.makedirs(os.path.dirname(rc), exist_ok=True)
+        data = (("" if text.endswith("\n") or not text else "\n") + line).encode(enc or "utf-8")
+        if enc is None and WIN:
+            data = b"\xef\xbb\xbf" + data  # a new profile: with a BOM, Windows PowerShell reads it as UTF-8
+        with open(rc, "ab") as f:
+            f.write(data)
         changed.append(rc)
     return changed
 
 
 def shell():
+    if WIN:
+        return (ps_exes() or ["powershell.exe"])[0]
     sh = os.environ.get("SHELL") or ""
     return sh if os.path.basename(sh) in ("zsh", "bash") and os.path.exists(sh) else shutil.which("zsh") or "/bin/bash"
 
 
+def lookup_ps(name):
+    """lookup() in PowerShell, with the profile so that what it defines is seen."""
+    ask = "$c = Get-Command -Name %s -ErrorAction SilentlyContinue | Select-Object -First 1; " \
+          "if ($c) { 'herdr-kind: ' + $c.CommandType }" % psq(name)
+    for profile in ([False] if os.environ.get("HERDR_ALIASES_NO_INTERACTIVE") else [True, False]):
+        try:
+            r = ps(shell(), ask, profile=profile)
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        m = re.search(r"^herdr-kind: (\w+)", r.stdout, re.M)
+        if m:
+            return {"Alias": "alias", "Function": "function", "Filter": "function", "Cmdlet": "builtin"}.get(m.group(1), "command")
+        if r.returncode == 0:
+            return None
+    return "command" if shutil.which(name) else None
+
+
 def lookup(name):
     """What `name` already is in the user's shell: alias, function, builtin, command, reserved or None."""
+    if WIN:
+        return lookup_ps(name)
     sh = shell()
     ask = ("whence -w -- %s" if sh.endswith("zsh") else "type -t -- %s") % shlex.quote(name)
     # -i sees the aliases from .zshrc (oh-my-zsh); without it, only builtins and PATH.
@@ -294,20 +520,35 @@ def check(name, command, old_name=None):
     if "{{" in PARAM_RE.sub("", command):
         errors.append("Invalid parameter: use {{name}} or {{name:default}}, with letters, digits and _.")
     if not errors and re.search(r"(?:^|[;&|(]|\n)\s*%s(?:\s|;|$)" % re.escape(name), command):
-        errors.append("The command calls the alias itself (infinite loop). Use “command %s …”." % name)
-    for rx, msg in DANGER:
+        errors.append("The command calls the alias itself (infinite loop). Use “%s …”." %
+                      (name + ".exe" if WIN else "command " + name))
+    for rx, msg in DANGER + (DANGER_PS if WIN else []):
         if re.search(rx, command):
             warnings.append("Dangerous: " + msg + ".")
     if any(re.search(rx, command) for rx in SECRETS):
         warnings.append("This looks like it contains a secret (token, password or key). "
                         "It would sit in plain text on disk: prefer an environment variable.")
+    if WIN and not os.environ.get("HERDR_ALIASES_RC"):
+        for exe, _, policy in ps_profiles():
+            if policy in ("Restricted", "AllSigned"):
+                warnings.append("%s does not run local scripts (execution policy %s), so aliases can't load there. "
+                                "Run once: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
+                                % (os.path.basename(exe), policy))
     if not errors:
-        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        with tempfile.NamedTemporaryFile("w", suffix=EXT, delete=False, encoding=encoding_of(EXT), newline="\n") as f:
             f.write(body_of({"name": name, "command": command}))
         try:
-            r = subprocess.run([shell(), "-n", f.name], capture_output=True, text=True, timeout=10)
-            if r.returncode != 0:
-                errors.append("Syntax error: " + r.stderr.replace(f.name + ":", "line ").strip())
+            if WIN:
+                r = ps(shell(), "$e = $null; $t = $null; "
+                       "[void][System.Management.Automation.Language.Parser]::ParseFile(%s, [ref]$t, [ref]$e); "
+                       "foreach ($x in $e) { 'line ' + $x.Extent.StartLineNumber + ': ' + $x.Message }; "
+                       "if ($e) { exit 1 }" % psq(f.name))
+                if r.returncode != 0:
+                    errors.append("Syntax error: " + (r.stdout.strip() or r.stderr.strip()))
+            else:
+                r = subprocess.run([shell(), "-n", f.name], capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    errors.append("Syntax error: " + r.stderr.replace(f.name + ":", "line ").strip())
         finally:
             os.unlink(f.name)
     return errors, warnings
@@ -336,6 +577,7 @@ def save(name, command, description="", tags="", old_name=None, force=False, dry
 WARP_DBS = [
     "Library/Group Containers/*.dev.warp/Library/Application Support/dev.warp.Warp-Stable/warp.sqlite",  # macOS
     ".local/state/warp-terminal/warp.sqlite",  # Linux
+    "AppData/Local/warp/Warp/data/warp.sqlite",  # Windows
 ]
 
 
@@ -346,7 +588,7 @@ def import_warp(db_path, force):
         return 1, {"errors": ["Warp's database was not found or can't be read. On macOS, let this app access "
                               "other apps' data (System Settings > Privacy & Security), or pass --db."]}
     try:
-        db = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(path), uri=True)
+        db = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro", uri=True)
         folders = dict(db.execute(
             "select m.server_id, f.name from folders f join object_metadata m "
             "on m.shareable_object_id = f.id and m.object_type = 'FOLDER'"))
@@ -397,6 +639,11 @@ def main():
     p.add_argument("--force", action="store_true", help="import the ones with warnings too")
     args = ap.parse_args()
     code, out = 0, {}
+    sys.stdout.reconfigure(encoding="utf-8")  # the mod reads UTF-8, whatever the system's code page
+
+    if WIN and not ps_exes():
+        print(json.dumps({"ok": False, "errors": ["PowerShell was not found on the PATH."], "warnings": []}))
+        sys.exit(1)
 
     if args.cmd == "list":
         out = {"aliases": load(), "installed": installed(), "dir": DIR}
